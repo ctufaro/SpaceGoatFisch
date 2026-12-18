@@ -9,6 +9,7 @@ import queue
 import threading
 import time
 import numpy as np
+from fisch_catalog import load_catalog
 from fisch_events import CatchParser, EventHub, MessageTracker, reconstruct, utc_now
 from fisch_ocr import make_engine
 
@@ -19,6 +20,8 @@ DEFAULT_CONFIG = {
     'preprocessing':'Color', 'scale':2, 'psm':6, 'tesseract_path':'',
     'min_confidence':.85, 'max_events':50000, 'subscriber_capacity':256,
     'debug':False, 'debug_history':20, 'diagnostic_history':100,
+    'catalog_path':'', 'llm_enabled':False, 'llm_endpoint':'', 'llm_model':'',
+    'llm_api_key_env':'FISCH_LLM_API_KEY', 'llm_timeout_seconds':3.0,
 }
 
 
@@ -63,6 +66,11 @@ class Config:
             raise ValueError('cors_origins must be a list of origins')
         if v['region'] is not None and (not isinstance(v['region'],list) or len(v['region'])!=4 or not all(type(x) is int for x in v['region']) or v['region'][2]<30 or v['region'][3]<20):
             raise ValueError('Region must be [left, top, width >= 30, height >= 20] in physical pixels')
+        for key in ('catalog_path','llm_endpoint','llm_model','llm_api_key_env'):
+            if not isinstance(v[key],str):
+                raise ValueError(key+' must be text')
+        if type(v['llm_enabled']) is not bool or not .1 <= v['llm_timeout_seconds'] <= 30:
+            raise ValueError('Invalid LLM enablement or timeout')
         for key in ('species','rarities','modifiers'):
             if key in v and (not isinstance(v[key],list) or not all(isinstance(x,str) and x.strip() for x in v[key])):
                 raise ValueError(key+' must be a list of nonempty strings')
@@ -106,16 +114,20 @@ class CaptureService:
         self.preview = ''
         self.tracker = MessageTracker()
         self.parser = self.make_parser(settings)
+        from fisch_resolution import CatchResolver, HTTPModel
+        self.resolver = CatchResolver(self.parser,HTTPModel(settings) if settings['llm_enabled'] else None)
 
     @staticmethod
     def make_parser(settings):
-        return CatchParser(settings.get('species'),settings.get('rarities'),settings.get('modifiers'))
+        catalog = load_catalog(settings['catalog_path']) if settings.get('catalog_path') else load_catalog()
+        return CatchParser(settings.get('species'),settings.get('rarities'),settings.get('modifiers'),catalog)
 
     def status(self):
         with self.lock:
             return {'started_at':self.started_at,**self.metrics,**self.hub.diagnostics(),
                     'monitoring':not self.stop_event.is_set(), 'region':self.config.snapshot()['region'],
-                    'ocr_engine':self.config.snapshot()['ocr_engine'], 'recent_rejections':list(self.rejected)}
+                    'ocr_engine':self.config.snapshot()['ocr_engine'], 'recent_rejections':list(self.rejected),
+                    'catalog':self.parser.catalog.summary(), 'resolution':self.resolver.status()}
 
     def update(self, **changes):
         with self.lock:
@@ -128,7 +140,7 @@ class CaptureService:
             settings = self.config.snapshot()
             if settings['region'] is None:
                 raise ValueError('Select a chat region first')
-            self.parser = self.make_parser(settings)
+            # Catalog and resolver are startup-scoped; restart to change them.
             # Preserve viewport tracking over stop/start to avoid replaying
             # messages still visible. A changed region starts a new baseline.
             if getattr(self,'tracked_region',None) != settings['region']:
@@ -212,7 +224,7 @@ class CaptureService:
             try:
                 if not message.complete:
                     raise ValueError('Partial/clipped message retained for possible continuation')
-                parsed = self.parser.parse(message.raw_text)
+                parsed = self.resolver.resolve(message.raw_text)
             except ValueError as exc:
                 with self.lock:
                     self.metrics['rejected_messages'] += 1

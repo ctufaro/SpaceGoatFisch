@@ -52,7 +52,7 @@ foreach ($metadata in (Get-ChildItem -LiteralPath $sitePackages -Directory -Filt
 $manifest = [ordered]@{
     application = 'Fisch Event Hub'
     target = 'Windows x64'
-    source_modules = @('spacegoat_fisch_server.py','fisch_events.py','fisch_ocr.py','fisch_service.py','fisch_desktop.py','reference-client.html') | ForEach-Object { @{ path = $_; sha256 = (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash } }
+    source_modules = @('spacegoat_fisch_server.py','fisch_events.py','fisch_catalog.py','fisch_catalog.json','fisch_resolution.py','fisch_ocr.py','fisch_service.py','fisch_desktop.py','reference-client.html') | ForEach-Object { @{ path = $_; sha256 = (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash } }
     source_sha256 = (Get-FileHash -LiteralPath 'spacegoat_fisch_server.py' -Algorithm SHA256).Hash
     executable_sha256 = (Get-FileHash -LiteralPath (Join-Path $bundle 'SpaceGoatFisch.exe') -Algorithm SHA256).Hash
     dependencies_sha256 = (Get-FileHash -LiteralPath 'spacegoat-requirements.lock' -Algorithm SHA256).Hash

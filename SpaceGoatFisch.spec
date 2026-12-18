@@ -2,7 +2,7 @@
 from PyInstaller.utils.hooks import collect_all
 from fisch_ocr import tesseract_bundle_files
 
-datas = [('reference-client.html','.'), ('tests/fixtures/fisch-chat.png','tests/fixtures'), ('tests/fixtures/fisch-chat.expected.json','tests/fixtures')]
+datas = [('fisch_catalog.json','.'), ('reference-client.html','.'), ('tests/fixtures/fisch-chat.png','tests/fixtures'), ('tests/fixtures/fisch-chat.expected.json','tests/fixtures')]
 binaries = []
 hiddenimports = ['test_fisch_hub', 'uvicorn.logging', 'uvicorn.loops.auto', 'uvicorn.protocols.http.h11_impl', 'uvicorn.lifespan.on']
 ocr_binaries, ocr_data = tesseract_bundle_files()

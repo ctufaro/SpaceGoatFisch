@@ -27,11 +27,12 @@
   },
   {
     "username": "Zachthatguy8",
-    "species": "Subspace Pufferfish",
+    "species": "Pufferfish",
     "rarity": "Rare",
     "weight_kg": 0.8,
     "modifiers": [
-      "Shiny"
+      "Shiny",
+      "Subspace"
     ],
     "perfect_catch": true
   },

@@ -1,28 +1,28 @@
-# OCR regression results
+# Catalog-based OCR regression results
 
-Measured on the existing `spacegoat-validation/current-chat-crop.png`, preserved as `tests/fixtures/fisch-chat.png`. Ground truth was transcribed from the image into `fisch-chat.expected.json`: six catches; the catch-streak notification is not a catch. Both engines received the same image with scale 2. Tesseract used PSM 6; RapidOCR used its built-in detector. Values are one measured read pass after engine creation; model initialization is excluded. Latency varies by hardware.
+The preserved `tests/fixtures/fisch-chat.png` contains six catches and a catch-streak notification. Both engines received the same image at scale 2; Tesseract used PSM 6 and RapidOCR used its detector. Latencies are single measured reads, excluding engine construction, and vary by hardware. LLM fallback was disabled.
 
-An exact match requires username, species, rarity, numeric weight, ordered modifiers and perfect-catch status all to match. ?Missed/incorrect? counts ground-truth catches without an exact match. ?Incorrect records? includes wrong identities/fields, not just invented extra announcements. Malformed records are rejected rather than repaired by guessing.
+The full supplied catalog corrects an earlier fixture label: Subspace is a mutation on Pufferfish, not part of the species name. `Void Wood` is missing from this catalog; that catch is retained with null species, attribute Giant, and unresolved text `Void Wood`. Ground truth retains Void Wood for the coverage comparison. The old starter-list six-match score is therefore not directly comparable to this classification benchmark.
 
-| Engine | Preprocessing | Exact / 6 | Missed/incorrect | Incorrect records | OCR ms |
+An exact match requires username, species, rarity, weight, ordered modifiers and perfect-catch status. Missed/incorrect means a ground-truth catch without an exact match, including unresolved catalog entries. Nonmatching output records include unresolved classifications and OCR mistakes; they are not all fabricated extra catches.
+
+| Engine | Preprocessing | Exact / 6 | Missed/incorrect | Nonmatching records | OCR ms |
 | --- | --- | --- | --- | --- | --- |
-| tesseract | Color | 6 | 0 | 0 | 866 |
-| tesseract | Contrast | 4 | 2 | 1 | 507 |
-| tesseract | Grayscale | 5 | 1 | 1 | 509 |
-| tesseract | Threshold | 3 | 3 | 2 | 507 |
-| tesseract | Red | 4 | 2 | 1 | 516 |
-| tesseract | Green | 3 | 3 | 1 | 432 |
-| tesseract | Blue | 6 | 0 | 0 | 519 |
-| rapidocr | Color | 2 | 4 | 1 | 5451 |
-| rapidocr | Contrast | 1 | 5 | 3 | 5328 |
-| rapidocr | Grayscale | 2 | 4 | 2 | 3038 |
-| rapidocr | Threshold | 2 | 4 | 1 | 3897 |
-| rapidocr | Red | 1 | 5 | 3 | 5314 |
-| rapidocr | Green | 2 | 4 | 2 | 5053 |
-| rapidocr | Blue | 3 | 3 | 2 | 5280 |
+| tesseract | Color | 5 | 1 | 1 | 440 |
+| tesseract | Contrast | 3 | 3 | 2 | 268 |
+| tesseract | Grayscale | 4 | 2 | 2 | 271 |
+| tesseract | Threshold | 2 | 4 | 3 | 264 |
+| tesseract | Red | 3 | 3 | 2 | 269 |
+| tesseract | Green | 2 | 4 | 2 | 224 |
+| tesseract | Blue | 5 | 1 | 1 | 262 |
+| rapidocr | Color | 2 | 4 | 1 | 2925 |
+| rapidocr | Contrast | 1 | 5 | 3 | 2728 |
+| rapidocr | Grayscale | 2 | 4 | 2 | 2837 |
+| rapidocr | Threshold | 1 | 5 | 2 | 2677 |
+| rapidocr | Red | 1 | 5 | 3 | 2858 |
+| rapidocr | Green | 2 | 4 | 2 | 2720 |
+| rapidocr | Blue | 2 | 4 | 3 | 2901 |
 
-**Default for new configurations: Tesseract + Color.** This preserved colored text better than grayscale/threshold on this fixture. Blue-channel isolation also matched all six with Tesseract, but a single screenshot does not justify discarding other text colors globally. Existing capture settings are preserved on migration.
+Tesseract Color retains all six catches, resolves five exactly, and flags the catalog gap. RapidOCR Color matches two exactly; letter/number and username confusions remain. Unknown species/rarities/modifiers are preserved rather than silently invented. New catalog vocabulary fixes classification coverage; it does not change pixels or guarantee correct OCR.
 
-RapidOCR Color parsed three records: two exact and one with a misread but syntactically valid username. Other messages contained a hyphen substituted for an underscore or letters substituted into weights (`9.o`, `O.4`) and were rejected. These results are exposed rather than silently correcting identities or numbers. Hybrid fallback can flag engine disagreement, but cannot guarantee correctness or recover messages that neither engine sees.
-
-Run `.venv\Scripts\python.exe evaluate_ocr.py --output .verification\ocr-results.json` to regenerate the full report including raw rows, parsed records and rejection reasons. The tests require the preserved Tesseract Color six-catch result and at least the two baseline RapidOCR Color matches. No new screenshot was included with the refactor specification.
+Reproduce: `.venv\Scripts\python.exe evaluate_ocr.py --output .verification\catalog\ocr-results.json`. The complete JSON report includes raw OCR rows, parsed records and rejection reasons. The screenshot regression requires five catalog-resolved Tesseract matches and at least the two baseline RapidOCR matches. All model adapter tests are mocked; no external LLM was used.

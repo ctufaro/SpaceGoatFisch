@@ -48,7 +48,7 @@ class ParserTests(unittest.TestCase):
         self.assertIn('\n',groups[0].raw_text)
 
     def test_missing_malformed_fields_never_invented(self):
-        for text in [A.replace('4.0kg','badkg'),A.replace('gambit',''),A.replace('Limited','Unknown'),A.rstrip('!'),A.replace('4.0kg','-4kg'),A.replace('4.0kg','0kg')]:
+        for text in [A.replace('4.0kg','badkg'),A.replace('gambit',''),A.rstrip('!'),A.replace('4.0kg','-4kg'),A.replace('4.0kg','0kg')]:
             with self.subTest(text=text),self.assertRaises(ValueError):
                 CatchParser().parse(text)
 
@@ -419,13 +419,179 @@ class ScreenshotRegressionTests(unittest.TestCase):
                 try:
                     parsed = asdict(CatchParser().parse(msg.raw_text))
                     parsed['modifiers'] = list(parsed['modifiers'])
-                    parsed.pop('issues')
+                    parsed = {key:parsed[key] for key in ('username','species','rarity','weight_kg','modifiers','perfect_catch')}
                     candidates.append(parsed)
                 except ValueError:
                     pass
             counts[name] = sum(candidate in expected for candidate in candidates)
-        self.assertEqual(counts['tesseract'],6,counts)
+        self.assertEqual(counts['tesseract'],5,counts)  # Void Wood is not in the supplied catalog.
         self.assertGreaterEqual(counts['rapidocr'],2,counts)
+
+
+class CatalogResolutionTests(unittest.TestCase):
+    def test_catalog_counts_and_startup_cache(self):
+        from fisch_catalog import load_catalog
+        a,b = load_catalog(),load_catalog()
+        self.assertIs(a,b)
+        self.assertEqual(a.summary()['species'],1651)
+        self.assertEqual((len(a.mutations),len(a.attributes),len(a.rarities)),(404,7,18))
+
+    def test_reported_cookie_ginger_snapper_regression(self):
+        parsed=CatchParser().parse('[System] FifthSparkGMZ has perfectly caught a Limited 2.0kg Cookie Ginger Snapper!')
+        self.assertEqual(parsed.species,'Ginger Snapper')
+        self.assertEqual(parsed.mutations,('Cookie',))
+        self.assertEqual(parsed.attributes,())
+        self.assertFalse(parsed.issues)
+
+    def test_longest_species_suffix_before_modifier_classification(self):
+        from dataclasses import replace
+        from fisch_catalog import load_catalog
+        catalog=replace(load_catalog(),species=('Snapper','Ginger Snapper','Cookie Ginger Snapper'))
+        parsed=CatchParser(catalog=catalog).parse('[System] 12345 has caught a Limited 2kg Cookie Ginger Snapper!')
+        self.assertEqual(parsed.species,'Cookie Ginger Snapper')
+        self.assertEqual(parsed.modifiers,())
+
+    def test_attributes_mutations_and_multiword_names(self):
+        parsed=CatchParser().parse('[System] PlayerA has caught a Limited 2kg Shiny Giant Nuclear Santa Walrus!')
+        self.assertEqual(parsed.modifiers,('Shiny','Giant','Nuclear'))
+        self.assertEqual(parsed.mutations,('Nuclear',))
+        self.assertEqual(parsed.attributes,('Shiny','Giant'))
+
+    def test_known_modifiers_after_unknown_text_are_not_lost(self):
+        parsed=CatchParser().parse('[System] PlayerA has caught a Limited 2kg Shiny Mystery Nuclear Strange Giant Santa Walrus!')
+        self.assertEqual(parsed.modifiers,('Shiny','Nuclear','Giant'))
+        self.assertEqual(parsed.unrecognized_text,('Mystery','Strange'))
+        self.assertTrue(parsed.issues)
+
+    def test_unknown_species_and_rarity_are_retained(self):
+        parsed=CatchParser().parse('[System] PlayerA has caught a FutureRarity 2kg Shiny Undocumented Creature!')
+        self.assertIsNone(parsed.rarity)
+        self.assertIsNone(parsed.species)
+        self.assertEqual(parsed.attributes,('Shiny',))
+        self.assertIn('Undocumented Creature',parsed.unrecognized_text)
+        self.assertIn('rarity: FutureRarity',parsed.unrecognized_text)
+
+    def test_multiword_and_plus_rarities(self):
+        for rarity in ('Limited+','Divine Secret'):
+            parsed=CatchParser().parse('[System] PlayerA has caught a '+rarity+' 2kg Cookie Ginger Snapper!')
+            self.assertEqual(parsed.rarity,rarity)
+
+    def test_no_hard_rarity_rejection_from_species_metadata(self):
+        parsed=CatchParser().parse('[System] PlayerA has caught a Rare 2kg Cookie Ginger Snapper!')
+        self.assertEqual(parsed.rarity,'Rare')
+        self.assertEqual(parsed.species,'Ginger Snapper')
+
+    def test_ambiguous_modifier_segmentation_is_flagged(self):
+        from dataclasses import replace
+        from fisch_catalog import load_catalog
+        catalog=replace(load_catalog(),mutations=('A B','A','B'))
+        parsed=CatchParser(catalog=catalog).parse('[System] PlayerA has caught a Limited 2kg A B Santa Walrus!')
+        self.assertEqual(parsed.modifiers,())
+        self.assertEqual(parsed.unrecognized_text,('A B',))
+        self.assertTrue(any('Ambiguous' in reason for reason in parsed.issues))
+
+    def test_fully_deterministic_catch_never_calls_model(self):
+        from fisch_resolution import CatchResolver
+        model=unittest.mock.Mock(side_effect=AssertionError('Should not call LLM'))
+        resolver=CatchResolver(CatchParser(),model)
+        self.assertEqual(resolver.resolve(A).resolution_method,'deterministic')
+        model.assert_not_called()
+        self.assertEqual(resolver.status()['llm_calls'],0)
+
+    def test_disabled_model_preserves_unknown_text(self):
+        from fisch_resolution import CatchResolver
+        resolver=CatchResolver(CatchParser())
+        parsed=resolver.resolve(A.replace('Nuclear','Mystery'))
+        self.assertEqual(parsed.unrecognized_text,('Mystery',))
+        self.assertEqual(resolver.status()['llm_calls'],0)
+
+    def test_model_resolves_typo_with_original_evidence(self):
+        from fisch_resolution import CatchResolver
+        model=unittest.mock.Mock(return_value={'species':'Ginger Snapper','modifiers':['Cookie'],'rarity':'Limited'})
+        resolver=CatchResolver(CatchParser(),model)
+        parsed=resolver.resolve('[System] PlayerA has caught a Limited 2kg Cokie Ginger Snapper!')
+        self.assertEqual(parsed.mutations,('Cookie',))
+        self.assertEqual(parsed.resolution_method,'llm_assisted')
+        self.assertTrue(parsed.issues)
+        self.assertEqual(resolver.status()['llm_calls'],1)
+
+    def test_model_can_disambiguate_valid_modifier_segmentation(self):
+        from dataclasses import replace
+        from fisch_catalog import load_catalog
+        from fisch_resolution import CatchResolver
+        parser=CatchParser(catalog=replace(load_catalog(),mutations=('A B','A','B')))
+        model=lambda *_:{'species':'Santa Walrus','modifiers':['A','B'],'rarity':'Limited'}
+        parsed=CatchResolver(parser,model).resolve('[System] PlayerA has caught a Limited 2kg A B Santa Walrus!')
+        self.assertEqual(parsed.modifiers,('A','B'))
+        self.assertEqual(parsed.resolution_method,'llm_assisted')
+
+    def test_model_failure_hallucination_and_word_deletion_preserve_catch(self):
+        from fisch_resolution import CatchResolver
+        raw='[System] PlayerA has caught a Limited 2kg Mystery Nuclear Santa Walrus!'
+        for model in [unittest.mock.Mock(side_effect=TimeoutError()),
+                      lambda *_:{'species':'Invented Species','modifiers':[],'rarity':'Limited'},
+                      lambda *_:{'species':'Santa Walrus','modifiers':['Nuclear'],'rarity':'Limited'}]:
+            parsed=CatchResolver(CatchParser(),model).resolve(raw)
+            self.assertEqual(parsed.species,'Santa Walrus')
+            self.assertIn('Mystery',parsed.unrecognized_text)
+            self.assertEqual(parsed.resolution_method,'deterministic')
+
+    def test_service_exposes_classification_and_never_discards_unrecognized_catch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            service=CaptureService(Config(folder))
+            raw='[System] PlayerA has caught a UnknownRarity 2kg Giant Void Wood!'
+            events=service.process(OCRResult(rows(raw),'test',1),utc_now())
+            self.assertEqual(len(events),1)
+            data=events[0].json()
+            self.assertEqual(data['raw_text'],raw)
+            self.assertIsNone(data['rarity'])
+            self.assertEqual(data['attributes'],['Giant'])
+            self.assertIn('Void Wood',data['unrecognized_text'])
+            self.assertEqual(service.status()['catalog']['species'],1651)
+            self.assertFalse(service.status()['resolution']['llm_enabled'])
+
+    def test_http_model_uses_configured_endpoint_without_real_network(self):
+        from fisch_resolution import HTTPModel
+        import os
+        from fisch_service import DEFAULT_CONFIG
+        settings=dict(DEFAULT_CONFIG)
+        settings.update(llm_endpoint='http://127.0.0.1:9999/v1/chat/completions',llm_model='configured-model')
+        result={'species':'Ginger Snapper','modifiers':['Cookie'],'rarity':'Limited'}
+        response=unittest.mock.MagicMock()
+        response.__enter__.return_value.read.return_value=json.dumps({'choices':[{'message':{'content':json.dumps(result)}}]}).encode()
+        opener=unittest.mock.Mock()
+        opener.open.return_value=response
+        with patch.dict(os.environ,{'FISCH_LLM_API_KEY':'fake-test-key'}),patch('fisch_resolution.build_opener',return_value=opener):
+            actual=HTTPModel(settings)(CatchParser().parse('[System] PlayerA has caught a Limited 2kg Cokie Ginger Snapper!'),CatchParser())
+        self.assertEqual(actual,result)
+        request=opener.open.call_args.args[0]
+        self.assertEqual(json.loads(request.data)['model'],'configured-model')
+        self.assertEqual(opener.open.call_args.kwargs['timeout'],3.)
+
+    def test_unknown_rarity_model_correction_does_not_change_catch_identity(self):
+        from fisch_resolution import CatchResolver
+        model=lambda *_:{'species':'Ginger Snapper','modifiers':['Cookie'],'rarity':'Limited'}
+        result=CatchResolver(CatchParser(),model).resolve('[System] PlayerA has caught a Limlted 2kg Cookie Ginger Snapper!')
+        self.assertEqual(result.rarity,'Limited')
+        self.assertEqual((result.username,result.weight_kg),('PlayerA',2.))
+        self.assertEqual(result.resolution_method,'llm_assisted')
+
+    def test_source_catalog_is_bundled_and_is_not_reopened_per_parse(self):
+        from fisch_catalog import load_catalog
+        catalog=load_catalog()
+        parser=CatchParser(catalog=catalog)
+        with patch('pathlib.Path.open',side_effect=AssertionError('Unexpected catalog read')):
+            parser.parse(A)
+            parser.parse(B)
+
+
+    def test_invalid_catalog_fails_clearly(self):
+        from fisch_catalog import load_catalog
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'bad.json'
+            path.write_text('{"schema_version":2}')
+            with self.assertRaisesRegex(ValueError,'schema'):
+                load_catalog(str(path))
 
 
 if __name__=='__main__':

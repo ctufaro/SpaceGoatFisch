@@ -11,10 +11,13 @@ import threading
 import time
 import unicodedata
 import uuid
+from fisch_catalog import load_catalog, normalized_name
 
-DEFAULT_RARITIES = ['Common', 'Uncommon', 'Unusual', 'Rare', 'Legendary', 'Mythical', 'Exotic', 'Secret', 'Limited', 'Divine']
-DEFAULT_SPECIES = ['Santa Walrus', 'Cinnamon Cod', 'Trout', 'Carp', 'Bass', 'Sea Bass', 'Scylla', 'Whisker Bill', 'Colossal Squid', 'Subspace Pufferfish', 'Obsidian Salmon', 'Void Wood']
-DEFAULT_MODIFIERS = ['Nuclear', 'Shiny', 'Thankful', 'Big', 'Giant', 'Darkened', 'Sparkling', 'Albino', 'Hexed', 'Plagued', 'Harmonized', 'Negative', 'Jolly', 'Typhoon', 'Fossilized']
+# Backwards-compatible exported vocabulary constants; the catalog is primary.
+_CATALOG = load_catalog()
+DEFAULT_RARITIES = _CATALOG.rarities
+DEFAULT_SPECIES = _CATALOG.species
+DEFAULT_MODIFIERS = _CATALOG.mutations + _CATALOG.attributes
 
 
 def utc_now():
@@ -40,11 +43,16 @@ class Message:
 class ParsedCatch:
     username: str
     species: str | None
-    rarity: str
+    rarity: str | None
     weight_kg: float
     modifiers: tuple[str, ...]
     perfect_catch: bool | None
     issues: tuple[str, ...] = ()
+    mutations: tuple[str, ...] = ()
+    attributes: tuple[str, ...] = ()
+    unrecognized_text: tuple[str, ...] = ()
+    resolution_method: str = 'deterministic'
+    description: str = ''
 
 
 @dataclass(frozen=True)
@@ -56,7 +64,7 @@ class CatchEvent:
     observed_at: str
     username: str
     species: str | None
-    rarity: str
+    rarity: str | None
     weight_kg: float
     modifiers: tuple[str, ...]
     perfect_catch: bool | None
@@ -65,52 +73,139 @@ class CatchEvent:
     ocr_confidence: float | None
     inspection_reasons: tuple[str, ...] = ()
     ocr_box: tuple[float, float, float, float] | None = None
+    mutations: tuple[str, ...] = ()
+    attributes: tuple[str, ...] = ()
+    unrecognized_text: tuple[str, ...] = ()
+    resolution_method: str = 'deterministic'
 
     def json(self):
         value = asdict(self)
-        value['modifiers'] = list(self.modifiers)
+        for key in ('modifiers','mutations','attributes','unrecognized_text'):
+            value[key] = list(value[key])
         value['inspection_reasons'] = list(self.inspection_reasons)
         value['ocr_box'] = list(self.ocr_box) if self.ocr_box else None
         return value
 
 
 class CatchParser:
-    """Only correct whitespace and Unicode punctuation; never guess identities/numbers."""
-    def __init__(self, species=None, rarities=None, modifiers=None):
-        self.species = sorted(DEFAULT_SPECIES if species is None else species, key=len, reverse=True)
-        self.rarities = DEFAULT_RARITIES if rarities is None else rarities
-        self.modifiers = sorted(DEFAULT_MODIFIERS if modifiers is None else modifiers, key=len, reverse=True)
-        rarities_regex = '|'.join(re.escape(x) for x in self.rarities)
-        self.pattern = re.compile(
-            r'^\[\s*System\s*\]\s*(?P<username>[A-Za-z0-9_]{1,20})\s*has\s*'
-            r'(?P<perfect>perfectly\s*)?caught\s*an?\s*(?P<rarity>'+rarities_regex+r')\s*'
-            r'(?P<weight>\d+(?:[.,]\d+)?)\s*kg\s*(?P<description>.*?)\s*[!.]+$', re.I)
+    """Exact catalog matching before any optional model assistance.
+
+    Longest species suffix wins, even when shorter suffixes also exist. Modifier
+    segmentation considers all whole-token paths, rather than losing tokens after
+    an unknown word or blindly choosing a greedy prefix. Catalog rarity hints
+    never override the observed rarity or reject an event-season variant.
+    """
+    def __init__(self, species=None, rarities=None, modifiers=None, catalog=None):
+        self.catalog = catalog or _CATALOG
+        def ordered(values):
+            canonical = {}
+            for value in values:
+                value = normalized_name(value)
+                canonical.setdefault(value.casefold(),value)
+            return sorted(canonical.values(),key=lambda v:(-len(v),v.casefold()))
+        # Optional legacy config lists extend, rather than replace, the catalog.
+        self.species = ordered(self.catalog.species + tuple(species or ()))
+        self.rarities = ordered(self.catalog.rarities + tuple(rarities or ()))
+        self.mutations = ordered(self.catalog.mutations + tuple(m for m in (modifiers or ())
+                                if normalized_name(m).casefold() not in {a.casefold() for a in self.catalog.attributes}))
+        self.attributes = ordered(self.catalog.attributes)
+        self.modifiers = ordered(self.mutations + self.attributes)
+        self.rarity_names = {r.casefold():r for r in self.rarities}
+        self.mutation_names = {m.casefold() for m in self.mutations}
+        self.attribute_names = {a.casefold() for a in self.attributes}
+        envelope = (r'^\[\s*System\s*\]\s*(?P<username>[A-Za-z0-9_]{1,20})\s*has\s*'
+                    r'(?P<perfect>perfectly\s*)?caught\s*an?\s*')
+        ending = r'(?P<weight>\d+(?:[.,]\d+)?)\s*kg\s*(?P<description>.*?)\s*[!.]+$'
+        self.pattern = re.compile(envelope+r'(?P<rarity>'+'|'.join(re.escape(r) for r in self.rarities)+r')\s*'+ending,re.I)
+        self.unknown_rarity_pattern = re.compile(envelope+r'(?P<rarity>[^\d]+?)\s+'+ending,re.I)
+        self.modifier_tokens = [(name,tuple(name.casefold().split())) for name in self.modifiers]
+
+    def resolve_description(self, description):
+        tokens = normalized_name(description).split()
+        folded = [t.casefold() for t in tokens]
+        species = None
+        suffix_length = 0
+        for name in self.species:
+            suffix = name.casefold().split()
+            if len(suffix)<=len(tokens) and folded[-len(suffix):] == suffix:
+                species, suffix_length = name,len(suffix)
+                break
+        prefix = tokens[:-suffix_length] if species else tokens
+        lower = [t.casefold() for t in prefix]
+        # Dynamic programming: minimize unknown tokens, then preserve multiple
+        # equally valid segmentations as ambiguity. Bound alternatives to two.
+        choices = {len(prefix):(0,[()])}
+        for index in range(len(prefix)-1,-1,-1):
+            cost,tail = choices[index+1]
+            options = [(cost+1,tuple(((False,prefix[index]),)+path for path in tail))]
+            for name,parts in self.modifier_tokens:
+                end = index+len(parts)
+                if lower[index:end] == list(parts):
+                    remaining,paths = choices[end]
+                    options.append((remaining,tuple(((True,name),)+path for path in paths)))
+            best = min(cost for cost,_ in options)
+            paths = []
+            for cost,variants in options:
+                if cost == best:
+                    for path in variants:
+                        if path not in paths:
+                            paths.append(path)
+                        if len(paths)>=2:
+                            break
+                if len(paths)>=2:
+                    break
+            choices[index] = best,paths
+        _,paths = choices[0]
+        path = paths[0]
+        known,unresolved,pending = [],[],[]
+        for recognized,value in path:
+            if recognized:
+                if pending:
+                    unresolved.append(' '.join(pending))
+                    pending = []
+                known.append(value)
+            else:
+                pending.append(value)
+        if pending:
+            unresolved.append(' '.join(pending))
+        unresolved = tuple(unresolved)
+        issues = []
+        if species is None:
+            issues.append('Unknown species; original description retained in raw_text')
+        if unresolved:
+            issues.append('Unrecognized description text: '+' | '.join(unresolved))
+        if len(paths)>1:
+            issues.append('Ambiguous modifier segmentation; catalog has multiple valid interpretations')
+            # Do not pick one interpretation as a confident observed fact.
+            known = []
+            unresolved = (normalized_name(' '.join(prefix)),) if prefix else ()
+        mutations = tuple(n for n in known if n.casefold() in self.mutation_names)
+        attributes = tuple(n for n in known if n.casefold() in self.attribute_names)
+        overlap = set(n.casefold() for n in known) & self.mutation_names & self.attribute_names
+        if overlap:
+            issues.append('Ambiguous mutation/attribute classification: '+', '.join(sorted(overlap)))
+        return species,tuple(known),mutations,attributes,unresolved,tuple(issues)
 
     def parse(self, raw):
-        text = ' '.join(unicodedata.normalize('NFKC', raw).split())
-        match = self.pattern.fullmatch(text)
+        text = normalized_name(raw)
+        match = self.pattern.fullmatch(text) or self.unknown_rarity_pattern.fullmatch(text)
         if not match:
             raise ValueError('Incomplete or malformed catch: username, rarity, numeric weight, or completion missing')
         fields = match.groupdict()
+        if fields['rarity'].rstrip().endswith('-'):
+            raise ValueError('Negative or malformed weight')
         weight = float(fields['weight'].replace(',', '.'))
         if not math.isfinite(weight) or weight <= 0:
             raise ValueError('Weight must be finite and positive')
         description = fields['description'].strip()
-        species = next((s for s in self.species if description.casefold() == s.casefold() or description.casefold().endswith(' '+s.casefold())), None)
-        issues, modifiers = [], []
-        if species is None:
-            issues.append('Unknown species; original description retained in raw_text')
-        else:
-            prefix = description[:-len(species)].strip()
-            while prefix:
-                modifier = next((m for m in self.modifiers if prefix.casefold() == m.casefold() or prefix.casefold().startswith(m.casefold()+' ')), None)
-                if modifier is None:
-                    issues.append('Unrecognized modifier text: '+prefix)
-                    break
-                modifiers.append(modifier)
-                prefix = prefix[len(modifier):].strip()
-        rarity = next(r for r in self.rarities if r.casefold() == fields['rarity'].casefold())
-        return ParsedCatch(fields['username'], species, rarity, weight, tuple(modifiers), bool(fields['perfect']), tuple(issues))
+        species,modifiers,mutations,attributes,unresolved,issues = self.resolve_description(description)
+        observed_rarity = fields['rarity'].strip()
+        rarity = self.rarity_names.get(observed_rarity.casefold())
+        if rarity is None:
+            issues += ('Unknown rarity: '+observed_rarity,)
+            unresolved = ('rarity: '+observed_rarity,)+unresolved
+        return ParsedCatch(fields['username'],species,rarity,weight,modifiers,bool(fields['perfect']),
+                           issues,mutations,attributes,unresolved,'deterministic',description)
 
 
 def reconstruct(rows):
@@ -269,7 +364,8 @@ class EventHub:
             event = CatchEvent(1,self.session_id,self.next_id,'fish_caught',observed_at or utc_now(),
                                parsed.username,parsed.species,parsed.rarity,parsed.weight_kg,tuple(parsed.modifiers),
                                parsed.perfect_catch,message.raw_text,engine,message.confidence,
-                               parsed.issues+tuple(extra_issues),message.box)
+                               parsed.issues+tuple(extra_issues),message.box,parsed.mutations,parsed.attributes,
+                               parsed.unrecognized_text,parsed.resolution_method)
             self.events.append(event)
             self.next_id += 1
             # One scheduled callback per subscriber; the thread-to-loop bridge

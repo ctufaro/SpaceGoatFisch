@@ -1,4 +1,4 @@
-﻿"""Repeatable real-image OCR evaluation; reports failures rather than guessing fields."""
+"""Repeatable real-image OCR evaluation; reports failures rather than guessing fields."""
 import argparse
 from dataclasses import asdict
 import json
@@ -25,7 +25,7 @@ def evaluate(image_path, expected_path, modes, output):
                     try:
                         parsed = asdict(parser.parse(message.raw_text))
                         parsed['modifiers'] = list(parsed['modifiers'])
-                        parsed.pop('issues')
+                        parsed = {key:parsed[key] for key in ('username','species','rarity','weight_kg','modifiers','perfect_catch')}
                         candidates.append(parsed)
                     except ValueError as exc:
                         rejected.append({'raw_text':message.raw_text,'reason':str(exc)})

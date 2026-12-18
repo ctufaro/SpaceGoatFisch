@@ -1,4 +1,4 @@
-﻿# Fisch Event Hub
+# Fisch Event Hub
 
 A single-process Windows/LAN service that captures a selected chat region, reconstructs Fisch announcements, and publishes observed catches. It contains no competition, scoring, leaderboard, prize, database, or OBS presentation logic. Clients interpret events independently.
 
@@ -27,7 +27,9 @@ Or specify physical capture pixels with `--region LEFT TOP WIDTH HEIGHT`. Withou
 
 - `fisch_service.py`: local JSON configuration, independent capture/OCR worker threads, a one-frame latest-view queue, meaningful image change detection, transient failure recovery, bounded diagnostics.
 - `fisch_ocr.py`: common row/result interface, reused Tesseract executable discovery, TSV confidence/boxes, preprocessing, RapidOCR physical row grouping, and selective Hybrid fallback. Hybrid runs a secondary engine on questionable primary output, not every frame; disagreement remains visible in inspection notes.
-- `fisch_events.py`: reconstruction, dictionary-assisted parser, ordered viewport tracking, immutable event records, bounded in-memory history, and subscriber fan-out.
+- `fisch_catalog.py` / `fisch_catalog.json`: validated, immutable vocabulary cached at startup (1,651 species, 404 mutations, 7 attributes, 18 rarities).
+- `fisch_events.py`: longest species suffix resolution, whole-token modifier classification, ordered viewport tracking, immutable history, and subscriber fan-out.
+- `fisch_resolution.py`: deterministic-first resolver and optional configured model fallback; off by default.
 - `spacegoat_fisch_server.py`: FastAPI GET endpoints and native async SSE. Commits precede publication. A shared lock atomically captures replay and registers a live subscriber. Every client has its own bounded queue and bounded thread-to-loop bridge; slow clients receive a reset and reconnect through history.
 - `fisch_desktop.py`: local capture settings, reused screen selector, OCR preview and diagnostic log.
 - `reference-client.html`: dependency-free demonstration client; loads retained history, joins live delivery from that cursor, deduplicates IDs within a session, reconnects, and detects gaps/session changes. It renders JSON using text nodes and keeps at most 500 records in the DOM.
@@ -70,7 +72,7 @@ History/status include `session_id`, `oldest_event_id`, `latest_event_id`, and `
 }
 ```
 
-Additional diagnostic fields `inspection_reasons` and `ocr_box` do not change schema version 1. The observation timestamp is captured with the screenshot, before OCR. Raw text retains original line breaks. Unknown species is `null`; known modifiers are an array, and unresolved description text is retained in raw text and inspection notes. Explicit absence of `perfectly` produces `false`; no perfect status is inferred from game state. Missing/invalid username, rarity or weight rejects the record into bounded diagnostics. Complete parseable low-confidence records are retained with inspection notes; consumers decide whether to use them.
+Additional fields `mutations`, `attributes`, `unrecognized_text`, `resolution_method`, `inspection_reasons` and `ocr_box` extend schema version 1. `modifiers` remains the ordered combined mutation/attribute list for existing clients. The observation timestamp is captured with the screenshot, before OCR. Raw text retains original line breaks. Unknown species or rarity is `null`; known modifiers are classified into mutation and attribute arrays, and unresolved words are retained in `unrecognized_text`, original `raw_text`, and inspection notes. Explicit absence of `perfectly` produces `false`; no perfect status is inferred from game state. A malformed announcement envelope, missing username or invalid numeric weight stays in bounded rejection diagnostics; an unfamiliar species, rarity or modifier does not discard a parseable catch. Complete parseable low-confidence records are retained with inspection notes; consumers decide whether to use them.
 
 Replay procedure:
 
@@ -106,11 +108,35 @@ Useful settings (restart after changing network, retention, queues, or dictionar
 }
 ```
 
-Existing migrated preprocessing choices are preserved. Dictionaries `species`, `rarities`, and `modifiers` can replace the built-in starter lists. Species matching uses the longest valid suffix. The supplied species list is deliberately small, not a complete Fisch catalogue; unknown descriptions remain inspectable instead of being invented. Supported preprocessing: Color, Contrast (maximum RGB channel), Grayscale, Threshold, Red, Green and Blue. Upscaling and Tesseract page segmentation are configurable; RapidOCR retains its detector-based segmentation.
+Existing migrated preprocessing choices are preserved. The supplied `fisch_catalog.json` is loaded once at startup and shared across parses. Optional legacy lists `species`, `rarities`, and `modifiers` now extend the catalog instead of replacing it. `catalog_path` can select another catalog with the same schema; restart to reload it. An unreadable/invalid catalog reports an error rather than silently reverting to a tiny vocabulary. Species matching uses the longest whole-token suffix, then resolves the remaining prefix into catalog mutations and attributes. Unknown words are preserved and equally valid modifier segmentations are flagged. Species rarity metadata is only a hint and never overrides the observed announcement rarity. Catalog notes/source descriptions are data, not executable instructions. Supported preprocessing: Color, Contrast (maximum RGB channel), Grayscale, Threshold, Red, Green and Blue. Upscaling and Tesseract page segmentation are configurable; RapidOCR retains its detector-based segmentation.
 
 On Windows, mark the LAN as **Private**. Allow the packaged executable (or the Python interpreter used by the launcher) through Windows Defender Firewall for **Private networks only**, with inbound TCP on the configured port. Both machines must be able to reach each other; guest Wi-Fi/client isolation can prevent this. No router port forwarding or public exposure is needed. This service has no authentication: use a trusted LAN and a restricted private-network firewall rule.
 
 CORS origins are exact browser origins (`scheme://host:port`). Same-origin `/client` needs no CORS entry. For a separately hosted client add its origin. For a standalone `file://` reference client, browsers typically send origin `null`; add `"null"` only if that workflow is needed. Ordinary remote clients cannot change capture settings or access desktop controls through this API.
+
+## Optional LLM fallback
+
+The LLM fallback is **off by default**, as requested. Exact catalog resolution is always attempted first; fully resolved catches never invoke a model, even when OCR confidence is low. Only unresolved vocabulary or ambiguous modifier interpretations qualify. Hybrid OCR retries are separate and do not invoke the model.
+
+To configure a provider later, set these fields in `event-hub.json` and restart:
+
+```json
+{
+  "llm_enabled": true,
+  "llm_endpoint": "http://127.0.0.1:1234/v1/chat/completions",
+  "llm_model": "YOUR_CONFIGURED_MODEL",
+  "llm_api_key_env": "FISCH_LLM_API_KEY",
+  "llm_timeout_seconds": 3.0
+}
+```
+
+The adapter accepts an OpenAI-compatible [Chat Completions JSON interface](https://developers.openai.com/api/reference/resources/chat), including JSON-object response mode. Set the exact endpoint/model supported by your provider. If authentication is required, put the key in the named environment variable, not configuration or Git. The example is a local endpoint placeholder; no model is bundled or selected automatically. There are no model calls or network requirements while disabled.
+
+Only the observed description/rarity, unresolved words, and vocabulary are sent to the configured endpoint. Returned names must exist in the catalog. Suggestions cannot change a resolved species/rarity, username, weight, perfect-catch status or original raw text; they must retain known modifiers and pass conservative character-level evidence checks without adding/deleting words. Unsupported suggestions, timeouts, malformed JSON and provider errors leave the deterministic catch intact with inspection notes. Accepted assistance is labeled `resolution_method: "llm_assisted"` and remains flagged for review. The callback can disambiguate valid modifier segmentation or repair minor spelling errors; it is intentionally not an unrestricted catch rewriter.
+
+Requests run in the background OCR worker, never the HTTP/capture acquisition thread, with a configurable socket timeout, a bounded response, no redirects and no automatic retries. A slow enabled provider can still delay OCR and increase `frames_dropped`. Status exposes catalog counts/date plus LLM call, resolution, failure and disabled/oversized skip counters. No real provider has been contacted in validation; adapter requests and responses are tested locally with mocks.
+
+For example, `Cookie Ginger Snapper` resolves entirely offline to species `Ginger Snapper`, mutations `["Cookie"]`, attributes `[]`, and `unrecognized_text: []`. `Giant Void Wood` retains attribute `Giant`, null species and unresolved `Void Wood` until the vocabulary is extended or a supported resolution becomes available.
 
 ## Diagnostics and limitations
 
@@ -118,7 +144,7 @@ Status reports frames captured, skipped frames, dropped frames, OCR executions/l
 
 Tracking combines normalized/fuzzy text (without fuzzing numeric values or usernames), relative ordering, bounding-box vertical movement, scrolling overlap, and bounded recent viewport history. It does not permanently deduplicate catch fields. Distinct identical messages appended or revealed by ordered scrolling are separate events. Entirely identical viewports cannot show that another identical catch arrived. Rapid scrolling between captures, obstruction, changed wrapping, OCR mistakes, or messages clipped across several frames can lose or misidentify observations. These are reported as tracking/rejection diagnostics; no claim of perfect delivery from unseen game frames is made. Slower OCR can replace queued frames with newer views; `frames_dropped` exposes this.
 
-The stored fixture contains six catch messages and a catch-streak notification. Tesseract Color matched **6/6**, RapidOCR Color **2/6** exactly on this machine. See [OCR-Results.md](OCR-Results.md) for all preprocessing results, misses, incorrect records and latency. One screenshot is a regression sample, not a general accuracy guarantee. No fresh screenshot was attached to the refactor request; the existing repository validation crop was preserved.
+The stored fixture contains six catch messages and a catch-streak notification. With the supplied catalog, Tesseract Color matched **5/6**, RapidOCR Color **2/6** exactly on this machine. All six Tesseract catches are retained: the remaining description, `Void Wood`, is absent from the catalog and is correctly left unresolved. The fixture now classifies Subspace as a mutation on Pufferfish, correcting the earlier starter-list label. See [OCR-Results.md](OCR-Results.md) for all preprocessing results, misses, incorrect records and latency. One screenshot is a regression sample, not a general accuracy guarantee. No fresh screenshot was attached to the refactor request; the existing repository validation crop was preserved.
 
 ## Test and package
 
