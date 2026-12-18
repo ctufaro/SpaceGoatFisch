@@ -1,0 +1,56 @@
+[
+  {
+    "username": "outlaw2015x",
+    "species": "Scylla",
+    "rarity": "Secret",
+    "weight_kg": 398864.8,
+    "modifiers": [],
+    "perfect_catch": false
+  },
+  {
+    "username": "Thing_6",
+    "species": "Whisker Bill",
+    "rarity": "Mythical",
+    "weight_kg": 66.7,
+    "modifiers": [],
+    "perfect_catch": true
+  },
+  {
+    "username": "Bruh",
+    "species": "Colossal Squid",
+    "rarity": "Mythical",
+    "weight_kg": 836.8,
+    "modifiers": [
+      "Darkened"
+    ],
+    "perfect_catch": false
+  },
+  {
+    "username": "Zachthatguy8",
+    "species": "Subspace Pufferfish",
+    "rarity": "Rare",
+    "weight_kg": 0.8,
+    "modifiers": [
+      "Shiny"
+    ],
+    "perfect_catch": true
+  },
+  {
+    "username": "holidaybag",
+    "species": "Obsidian Salmon",
+    "rarity": "Legendary",
+    "weight_kg": 9.0,
+    "modifiers": [],
+    "perfect_catch": false
+  },
+  {
+    "username": "FifthSparkGMZ",
+    "species": "Void Wood",
+    "rarity": "Legendary",
+    "weight_kg": 0.4,
+    "modifiers": [
+      "Giant"
+    ],
+    "perfect_catch": true
+  }
+]

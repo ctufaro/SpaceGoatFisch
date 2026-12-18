@@ -1,0 +1,58 @@
+﻿<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fisch Event Hub — Reference Client</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,sans-serif;background:#091923;color:#e4f5f6}
+body{max-width:1000px;margin:32px auto;padding:0 20px}h1{font-size:24px}form{display:flex;gap:12px;flex-wrap:wrap;align-items:end}
+label{display:grid;gap:8px;flex:1}input,button{font:inherit;padding:12px;border-radius:6px;border:1px solid #365064;background:#152d3c;color:inherit}
+button{background:#176375;cursor:pointer}#status{color:#7eeac3}#notice{color:#ffd38a}pre{background:#122735;padding:18px;border-radius:8px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+#meta{color:#a6bdcb}#events{padding:0;list-style:none}a{color:#7eeac3}
+</style></head><body>
+<h1>Fisch Event Hub</h1>
+<form id="connection"><label>Server URL<input id="url" type="url" required placeholder="http://192.168.1.50:8765"></label><button>Connect</button></form>
+<p id="status" role="status">Disconnected</p><p id="notice" role="alert"></p><p id="meta"></p>
+<p>Observed catch JSON · latest 500 shown · <a id="historyLink" href="#">Full retained history</a></p>
+<ul id="events" aria-label="Catch events"></ul>
+<script>
+const $=id=>document.getElementById(id);
+let stream=null,generation=0,cursor=0,session=null,retry=null,base='';
+$('url').value=location.protocol==='file:'?'http://127.0.0.1:8765':location.origin;
+function disconnect(){if(stream)stream.close();stream=null;clearTimeout(retry);generation++}
+function show(event){const li=document.createElement('li'),pre=document.createElement('pre');pre.textContent=JSON.stringify(event,null,2);li.append(pre);$('events').prepend(li);while($('events').children.length>500)$('events').lastChild.remove()}
+function meta(){ $('meta').textContent='Session: '+session+' · Last received event: '+cursor }
+async function connect(preserve=false){
+ disconnect();const current=generation;
+ try{
+  base=new URL($('url').value).href.replace(/\/$/,'');
+  if(!/^https?:\/\//.test(base))throw Error('Use an http:// or https:// server URL');
+  $('status').textContent='Loading history...';
+  const incremental=preserve&&session;
+  const query=incremental?'?after_id='+cursor+'&session_id='+encodeURIComponent(session):'';
+  const response=await fetch(base+'/api/catches'+query,{cache:'no-store'});
+  if(current!==generation)return;
+  if(response.status===409){const info=await response.json();$('notice').textContent='History reset: '+info.error+'. Only retained observations are available.';return connect(false)}
+  if(!response.ok)throw Error('History request failed ('+response.status+'). Check server URL and CORS settings.');
+  const history=await response.json();
+  if(current!==generation)return;
+  if(!incremental||session!==history.session_id){session=history.session_id;cursor=0;$('events').replaceChildren();for(const event of history.events.slice(-500))show(event);cursor=history.latest_event_id||0}
+  else for(const event of history.events){if(event.event_id>cursor){show(event);cursor=event.event_id}}
+  meta();$('historyLink').href=base+'/api/catches';
+  stream=new EventSource(base+'/api/events?after_id='+cursor+'&session_id='+encodeURIComponent(session));
+  stream.onopen=()=>{if(current===generation)$('status').textContent='Connected — listening for catches'};
+  stream.addEventListener('session',event=>{if(current!==generation)return;const info=JSON.parse(event.data);if(info.session_id!==session){$('notice').textContent='Server session changed; loading retained history.';connect(false)}});
+  stream.addEventListener('fish_caught',message=>{
+   if(current!==generation)return;
+   const event=JSON.parse(message.data);
+   if(event.session_id!==session){$('notice').textContent='Server restarted; loading the new session.';connect(false);return}
+   if(event.event_id<=cursor)return;
+   if(event.event_id!==cursor+1){$('notice').textContent='Event gap detected; recovering retained history.';connect(true);return}
+   cursor=event.event_id;show(event);meta();
+  });
+  stream.addEventListener('reset',message=>{if(current!==generation)return;const reset=JSON.parse(message.data);$('notice').textContent='Stream reset: '+reset.reason+'. Recovering retained history.';connect(reset.reason==='slow_subscriber')});
+  stream.onerror=()=>{if(current===generation)$('status').textContent='Connection interrupted — reconnecting...'};
+ }catch(error){if(current!==generation)return;$('status').textContent=error.message;retry=setTimeout(()=>connect(preserve),3000)}
+}
+$('connection').onsubmit=event=>{event.preventDefault();$('notice').textContent='';session=null;connect(false)};
+window.addEventListener('beforeunload',disconnect);
+if(location.protocol!=='file:')connect(false);
+</script></body></html>

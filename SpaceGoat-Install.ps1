@@ -12,13 +12,13 @@ if ($source -ne $destination) {
     New-Item -ItemType Directory -Path $destination -Force | Out-Null
     Get-ChildItem -LiteralPath $source | Copy-Item -Destination $destination -Recurse -Force
 }
-$shortcutName = 'SpaceGoat Fisch Tournament Server.lnk'
+$shortcutName = 'Fisch Event Hub.lnk'
 $shellObject = New-Object -ComObject WScript.Shell
 foreach ($folder in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {
     $shortcut = $shellObject.CreateShortcut((Join-Path $folder $shortcutName))
     $shortcut.TargetPath = Join-Path $destination 'SpaceGoatFisch.exe'
     $shortcut.WorkingDirectory = $destination
-    $shortcut.Description = 'LAN tournament capture and OBS leaderboard'
+    $shortcut.Description = 'LAN Fisch catch observation and event streaming'
     $shortcut.Save()
 }
 Write-Host "Installed to $destination. Launch the SpaceGoat shortcut on your desktop."
